@@ -1006,6 +1006,11 @@
 
     <div class="card">
       <p class="card-title">Firma Cliente</p>
+      <!-- Checkbox: cliente non presente -->
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;padding:10px 12px;background:#fff7ed;border-radius:8px;border:1px solid #fed7aa">
+        <input type="checkbox" id="firma-non-presente-cb" onchange="toggleClienteNonPresente()" style="width:18px;height:18px;accent-color:#ea580c;cursor:pointer;flex-shrink:0">
+        <label for="firma-non-presente-cb" style="font-size:14px;color:#9a3412;font-weight:600;cursor:pointer;margin:0;line-height:1.3">Cliente non presente — nessuna firma disponibile</label>
+      </div>
       <!-- Canvas attivo (per la firma) -->
       <div id="firma-canvas-container">
         <canvas id="signature-canvas"></canvas>
@@ -1023,6 +1028,12 @@
         </div>
         <div class="sign-label" style="color:#10b981;font-weight:600">Firma acquisita e bloccata — non verrà modificata</div>
         <button class="btn btn-secondary" onclick="sbloccaFirma()" style="font-size:13px;padding:8px;margin-top:10px;width:100%">✏️ Modifica firma</button>
+      </div>
+      <!-- Label "Non presente" (mostrata quando checkbox attiva) -->
+      <div id="firma-non-presente-label" style="display:none;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:18px 12px;border:2px dashed #fed7aa;border-radius:8px;background:#fff7ed;text-align:center">
+        <span style="font-size:32px;line-height:1">👤</span>
+        <span style="font-size:18px;font-weight:800;color:#ea580c;letter-spacing:0.04em">NON PRESENTE</span>
+        <span style="font-size:12px;color:#9a3412">Il cliente non era in loco al momento dell'intervento</span>
       </div>
       <div class="form-group" style="margin-top:12px;margin-bottom:0">
         <label class="form-label">Nome e Cognome firmatario</label>
@@ -2648,6 +2659,29 @@ function sbloccaFirma() {
   toast('Firma sbloccata — il cliente può firmare di nuovo');
 }
 
+function toggleClienteNonPresente() {
+  const cb = document.getElementById('firma-non-presente-cb');
+  const canvasC = document.getElementById('firma-canvas-container');
+  const bloccataC = document.getElementById('firma-bloccata-container');
+  const npLabel = document.getElementById('firma-non-presente-label');
+  const firmatarioEl = document.getElementById('rapp-firmatario');
+  if (cb.checked) {
+    canvasC.style.display = 'none';
+    bloccataC.style.display = 'none';
+    npLabel.style.display = 'flex';
+    if (firmatarioEl) { firmatarioEl.value = ''; firmatarioEl.disabled = true; }
+  } else {
+    npLabel.style.display = 'none';
+    if (_firmaBloccata) {
+      bloccataC.style.display = 'block';
+    } else {
+      canvasC.style.display = 'block';
+      requestAnimationFrame(() => resizeCanvas());
+    }
+    if (firmatarioEl) firmatarioEl.disabled = false;
+  }
+}
+
 /* ═══════════════════════════════════════════════════════════
    CHIP SELECTOR
 ═══════════════════════════════════════════════════════════ */
@@ -2818,7 +2852,9 @@ function resetFormRapportino() {
   // Nascondi textarea materiali
   const matCont = document.getElementById('rapp-materiali-container');
   if (matCont) matCont.style.display = 'none';
-  // Pulisci firma
+  // Pulisci firma e checkbox non presente
+  const npCb = document.getElementById('firma-non-presente-cb');
+  if (npCb && npCb.checked) { npCb.checked = false; toggleClienteNonPresente(); }
   if (signaturePad && !_firmaBloccata) signaturePad.clear();
   // Cliente → resetta selezione (solo se non aperto da appuntamento)
   const rappCliente = document.getElementById('rapp-cliente');
@@ -2887,9 +2923,10 @@ async function generaPDF() {
   const commessa = (document.getElementById('rapp-commessa')?.value || '').trim();
   const numRapp = document.getElementById('rapp-numero').textContent;
 
+  const clienteNonPresente = document.getElementById('firma-non-presente-cb')?.checked || false;
   if (!lavori.trim()) { toast('Descrivi i lavori eseguiti'); return; }
   if (!statoImpianto) { toast('⚠️ Indica lo stato impianto a fine intervento (sezione 4)'); return; }
-  if (!_firmaBloccata && signaturePad && signaturePad.isEmpty()) { toast('La firma del cliente è richiesta'); return; }
+  if (!clienteNonPresente && !_firmaBloccata && signaturePad && signaturePad.isEmpty()) { toast('La firma del cliente è richiesta'); return; }
 
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const PW = 210; const PH = 297;
@@ -3119,19 +3156,32 @@ async function generaPDF() {
   doc.roundedRect(M + halfW + 5, y, halfW, firmaH, 2, 2, 'FD');
   doc.setFontSize(7); doc.setFont('helvetica', 'bold'); doc.setTextColor(100,116,139);
   doc.text('CLIENTE — ACCETTAZIONE LAVORI ESEGUITI', M + halfW + 9, y + 5, { maxWidth: halfW - 12 });
-  // Firma immagine
-  const sigData = _firmaBloccata || (signaturePad && !signaturePad.isEmpty() ? signaturePad.toDataURL() : null);
-  if (sigData && sigData.length > 100) {
-    doc.addImage(sigData, 'PNG', M + halfW + 9, y + 6, halfW - 18, 12);
+  if (clienteNonPresente) {
+    // ── Nessun cliente in loco ──
+    doc.setFontSize(13); doc.setFont('helvetica', 'bold'); doc.setTextColor(200, 80, 20);
+    doc.text('NON PRESENTE', M + halfW + (halfW / 2), y + 15, { align: 'center' });
+    doc.setFontSize(7); doc.setFont('helvetica', 'italic'); doc.setTextColor(140, 90, 60);
+    const npNote = doc.splitTextToSize('Cliente non in loco al momento dell\'intervento', halfW - 12);
+    doc.text(npNote, M + halfW + 9, y + 22);
+    // Linea tratteggiata al posto della firma
+    doc.setDrawColor(200, 80, 20); doc.setLineDashPattern([1, 1.5], 0); doc.setLineWidth(0.3);
+    doc.line(M + halfW + 9, y + 20, M + halfW + halfW - 4, y + 20);
+    doc.setLineDashPattern([], 0);
+  } else {
+    // ── Firma normale ──
+    const sigData = _firmaBloccata || (signaturePad && !signaturePad.isEmpty() ? signaturePad.toDataURL() : null);
+    if (sigData && sigData.length > 100) {
+      doc.addImage(sigData, 'PNG', M + halfW + 9, y + 6, halfW - 18, 12);
+    }
+    doc.setDrawColor(30, 64, 175); doc.setLineWidth(0.3);
+    doc.line(M + halfW + 9, y + 20, M + halfW + halfW - 4, y + 20);
+    doc.setLineWidth(0.2);
+    doc.setFontSize(7.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(50,60,80);
+    if (firmatario) doc.text(firmatario, M + halfW + 9, y + 25);
+    doc.setFontSize(6); doc.setFont('helvetica', 'normal'); doc.setTextColor(100,116,139);
+    const disclaimer = doc.splitTextToSize('Il sottoscritto dichiara che i lavori sopra descritti sono stati eseguiti in sua presenza e di aver preso visione delle anomalie segnalate.', halfW - 12);
+    doc.text(disclaimer, M + halfW + 9, y + 29);
   }
-  doc.setDrawColor(30, 64, 175); doc.setLineWidth(0.3);
-  doc.line(M + halfW + 9, y + 20, M + halfW + halfW - 4, y + 20);
-  doc.setLineWidth(0.2);
-  doc.setFontSize(7.5); doc.setFont('helvetica', 'bold'); doc.setTextColor(50,60,80);
-  if (firmatario) doc.text(firmatario, M + halfW + 9, y + 25);
-  doc.setFontSize(6); doc.setFont('helvetica', 'normal'); doc.setTextColor(100,116,139);
-  const disclaimer = doc.splitTextToSize('Il sottoscritto dichiara che i lavori sopra descritti sono stati eseguiti in sua presenza e di aver preso visione delle anomalie segnalate.', halfW - 12);
-  doc.text(disclaimer, M + halfW + 9, y + 29);
 
   y += firmaH + 4;
 
@@ -3188,7 +3238,8 @@ async function generaPDF() {
     tipo: tipoEl ? tipoEl.dataset.val : '-',
     statoImpianto,
     creato: new Date().toISOString(),
-    allegati: _rappAllegatiPending.length ? [..._rappAllegatiPending] : undefined
+    allegati: _rappAllegatiPending.length ? [..._rappAllegatiPending] : undefined,
+    clienteNonPresente: clienteNonPresente || undefined
   };
   const archivio = JSON.parse(localStorage.getItem('mda_rapportini') || '[]');
   archivio.push(rapp);
