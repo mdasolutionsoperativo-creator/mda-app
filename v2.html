@@ -662,7 +662,7 @@
         </div>
         <div id="gcal-actions" style="display:none;margin-top:12px;display:none;gap:8px;flex-wrap:wrap">
           <button class="btn-sm primary" onclick="gcalSyncAll()">⬆ Esporta tutto su Calendar</button>
-          <button class="btn-sm" onclick="gcalImport()">⬇ Importa da Calendar</button>
+          <button class="btn-sm" onclick="gcalImport(false)">⬇ Importa da Calendar</button>
           <span id="gcal-sync-info" style="font-size:11px;color:#6b7280;align-self:center"></span>
         </div>
         <div id="gcal-not-configured" style="font-size:12px;color:#9ca3af;margin-top:8px;display:none">
@@ -3374,7 +3374,8 @@ function gisLoaded() {
       _scheduleCalRefresh(exp); // v2.70: auto-refresh 2 min prima della scadenza
       if (currentTech && currentTech.isAdmin) {
         gcalUpdateUI(true);
-        if (!_calNoToast) gcalImport(); // non ricaricare tutto se è un refresh silenzioso
+        gcalImport(_calNoToast); // refresh silenzioso → nessun toast se non cambia nulla
+        _scheduleCalSync(); // v2.73: sync automatica admin ogni 5 min
         _calNoToast = false;
       } else {
         techCalUpdateUI(true);
@@ -3458,7 +3459,8 @@ function _gcalTryRestore() {
     _scheduleCalRefresh(exp); // v2.70: auto-refresh prima della scadenza
     if (currentTech && currentTech.isAdmin) {
       gcalUpdateUI(true);
-      gcalImport();
+      gcalImport(true);
+      _scheduleCalSync(); // v2.73: sync automatica admin ogni 5 min
     } else if (currentTech) {
       techCalUpdateUI(true);
       techCalSync();
@@ -3643,17 +3645,19 @@ function _scheduleCalRefresh(expMs) {
   }, delay);
 }
 
-// Avvia la sincronizzazione automatica del calendario ogni 15 minuti (solo tecnici).
+// Sincronizzazione automatica del calendario: tecnici ogni 15 minuti, admin ogni 5 minuti (v2.73),
+// così due admin su dispositivi diversi vedono presto gli stessi appuntamenti.
 function _scheduleCalSync() {
   if (_calSyncTimer) clearInterval(_calSyncTimer);
-  if (!currentTech || currentTech.isAdmin) return;
+  if (!currentTech) return;
+  const isAdm = !!currentTech.isAdmin;
   _calSyncTimer = setInterval(() => {
-    if (_gcalToken) techCalSync();
+    if (_gcalToken) { if (isAdm) gcalImport(true); else techCalSync(); }
     else if (_tokenClient) {
       _calNoToast = true;
       _tokenClient.requestAccessToken({ prompt: '', hint: currentTech.email || '' });
     }
-  }, 15 * 60 * 1000); // ogni 15 minuti
+  }, (isAdm ? 5 : 15) * 60 * 1000);
 }
 
 function _clearAllRefreshTimers() {
@@ -4660,20 +4664,35 @@ async function sincronizzaPresenzeDrive(_retried = false) {
     const archivio = JSON.parse(localStorage.getItem('mda_rapportini') || '[]');
     const esistenti = new Set(archivio.map(r => r.id));
     let nuovi = 0;
-    for (const f of metaFiles) {
-      try {
-        const r = await _swFetch(
-          `https://www.googleapis.com/drive/v3/files/${f.id}?alt=media`,
-          { headers: { Authorization: `Bearer ${_driveToken}` } }
-        );
-        if (!r.ok) continue;
-        const rapp = await r.json();
-        if (rapp?.id && !esistenti.has(rapp.id)) {
-          archivio.push(rapp);
-          esistenti.add(rapp.id);
-          nuovi++;
+    // v2.73: scarica SOLO i file non ancora presenti (l'id del rapportino è nel nome: rapp_meta_<id>.json)
+    // e a gruppi di 6 in parallelo, con avanzamento sul pulsante. Prima scaricava ogni volta tutti i file
+    // uno alla volta (centinaia) e sembrava "bloccato".
+    const daScaricare = metaFiles.filter(f => {
+      const m = /^rapp_meta_(.+)\.json$/.exec(f.name || '');
+      return !(m && esistenti.has(m[1]));
+    });
+    let _fatti = 0;
+    for (let i = 0; i < daScaricare.length; i += 6) {
+      const gruppo = daScaricare.slice(i, i + 6);
+      await Promise.all(gruppo.map(async f => {
+        try {
+          const r = await _swFetch(
+            `https://www.googleapis.com/drive/v3/files/${f.id}?alt=media`,
+            { headers: { Authorization: `Bearer ${_driveToken}` } }
+          );
+          if (!r.ok) return;
+          const rapp = await r.json();
+          if (rapp?.id && !esistenti.has(rapp.id)) {
+            archivio.push(rapp);
+            esistenti.add(rapp.id);
+            nuovi++;
+          }
+        } catch(e) { console.warn('Errore lettura', f.name, e); }
+        finally {
+          _fatti++;
+          if (btn) btn.textContent = `⏳ Sincronizzazione… ${_fatti}/${daScaricare.length}`;
         }
-      } catch(e) { console.warn('Errore lettura', f.name, e); }
+      }));
     }
     // Deduplication post-sync: rimuovi eventuali record fantasma con stesso contenuto ma ID diversi
     const archivioDedup = _deduplicaArchivio(archivio);
@@ -4964,68 +4983,139 @@ async function gcalSyncAll() {
   toast(err ? `⚠ ${err} errori — controlla la console` : `✅ ${ok} appuntamenti sincronizzati`);
 }
 
-// Import events from Google Calendar → app (last 7 days + next 60 days) via fetch
-async function gcalImport() {
-  if (!_gcalToken) return;
-  _deduplicateAppuntamenti(); // pulizia duplicati prima di importare
-  const timeMin = new Date(Date.now() - 30*86400000).toISOString();
-  const timeMax = new Date(Date.now() + 120*86400000).toISOString();
-  let imported = 0;
-  for (const [techId, calId] of Object.entries(GCAL.CALENDARS)) {
-    if (!calId) continue;
-    try {
-      const params = new URLSearchParams({ timeMin, timeMax, singleEvents: 'true', orderBy: 'startTime', maxResults: '250' });
-      const res = await fetch(`${_GCAL_API}/${encodeURIComponent(calId)}/events?${params}`, {
-        headers: { 'Authorization': `Bearer ${_gcalToken}` }
-      });
-      const data = await res.json();
-      let needsSave = false;
-      for (const ev of (data.items || [])) {
-        if (!ev.start?.dateTime) continue;
-        const alreadyById  = appuntamenti.find(a => a.gcalId === ev.id)
-                          || interventoExtra.find(a => a.gcalId === ev.id);
-        const mdaIdMatch   = ev.description?.match(/\[mda_id:([^\]]+)\]/);
-        const alreadyByTag = mdaIdMatch && (
-          appuntamenti.find(a => a.id === mdaIdMatch[1])
-          || interventoExtra.find(a => a.id === mdaIdMatch[1])
-        );
-        const existing = alreadyById || alreadyByTag;
-        const evAllegati = _parseAllegatiFromDesc(ev.description);
-        const evCompletato = ev.description?.includes('✅ COMPLETATO') || false;
-        if (existing) {
-          // Aggiorna allegati e completato se cambiati
-          if (JSON.stringify(existing.allegati||[]) !== JSON.stringify(evAllegati)) {
-            existing.allegati = evAllegati; needsSave = true;
-          }
-          if (existing.completato !== evCompletato) { existing.completato = evCompletato; needsSave = true; }
-          if (alreadyById && !alreadyById.gcalId) { alreadyById.gcalId = ev.id; needsSave = true; }
-          continue;
-        }
-        const dateStr = ev.start.dateTime.split('T')[0];
-        const timeStr = ev.start.dateTime.split('T')[1].slice(0,5);
-        const timeEnd = ev.end?.dateTime?.split('T')[1]?.slice(0,5) || '';
-        const clienteM = CLIENTI.find(c => ev.summary?.includes(c.nome) || ev.summary?.includes(c.codice||'XXX'));
-        const cidMatch = ev.description?.match(/\[mda_cid:([^\]]+)\]/);
-        const resolvedClienteId = cidMatch?.[1] || clienteM?.id || '';
-        const resolvedClienteNome = clienteM?.nome || (resolvedClienteId ? CLIENTI.find(c=>c.id===resolvedClienteId)?.nome : '') || ev.summary || '';
-        appuntamenti.push({
-          id: 'gcal_' + ev.id, gcalId: ev.id,
-          tecnico: techId, data: dateStr, ora: timeStr, ora_fine: timeEnd,
-          clienteId: resolvedClienteId, clienteNome: resolvedClienteNome,
-          tipo_intervento: ev.description?.match(/Tipo:\s*([^\n\[]+)/)?.[1]?.trim() || '',
-          note: (ev.description || '').replace(/\[mda_id:[^\]]+\]|\[mda_cid:[^\]]+\]|\[mda_al:[^\]]+\]|✅ COMPLETATO/g,'').trim(),
-          allegati: evAllegati,
-          completato: evCompletato,
-          source: 'gcal'
-        });
-        imported++;
-      }
-      if (needsSave) saveAppuntamenti();
-    } catch(e) { console.warn('GCal import error', techId, e); }
-  }
-  if (imported > 0) { saveAppuntamenti(); renderHome(); renderAgendaList(); toast(`⬇ ${imported} eventi importati da Calendar`); }
+// Import/allineamento eventi Google Calendar → app (admin).
+// v2.73: oltre ai nuovi eventi, allinea anche quelli già presenti (data, orario, tecnico, cliente, tipo, note,
+// squadra, allegati) e rimuove quelli cancellati da un altro admin. Così due admin su dispositivi diversi
+// vedono sempre gli stessi appuntamenti. silent=true → nessun toast se non cambia nulla (sync automatica).
+let _gcalImportRunning = false;
+async function gcalImport(silent = false) {
+  if (!_gcalToken || _gcalImportRunning) return;
+  _gcalImportRunning = true;
   const info = document.getElementById('gcal-sync-info');
-  if (info) info.textContent = `Ultima sync: ${new Date().toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'})}`;
+  if (info && !silent) info.textContent = 'Sincronizzazione…';
+  try {
+    _deduplicateAppuntamenti(); // pulizia duplicati prima di importare
+    const timeMin = new Date(Date.now() - 30*86400000).toISOString();
+    const timeMax = new Date(Date.now() + 120*86400000).toISOString();
+    let imported = 0, updated = 0, needsSave = false, allOk = true;
+    const seenGcalIds = new Set();
+    for (const [techId, calId] of Object.entries(GCAL.CALENDARS)) {
+      if (!calId) continue;
+      try {
+        // Scarica tutte le pagine di eventi del calendario del tecnico
+        const items = [];
+        let pageToken = '';
+        do {
+          const params = new URLSearchParams({ timeMin, timeMax, singleEvents: 'true', orderBy: 'startTime', maxResults: '250' });
+          if (pageToken) params.set('pageToken', pageToken);
+          const res = await fetch(`${_GCAL_API}/${encodeURIComponent(calId)}/events?${params}`, {
+            headers: { 'Authorization': `Bearer ${_gcalToken}` }
+          });
+          if (res.status === 401) {
+            _gcalToken = null; localStorage.removeItem('mda_gcal_tok');
+            gcalUpdateUI(false);
+            if (!silent) toast('⚠️ Sessione Calendar scaduta, riconnetti');
+            return;
+          }
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const data = await res.json();
+          items.push(...(data.items || []));
+          pageToken = data.nextPageToken || '';
+        } while (pageToken);
+
+        for (const ev of items) {
+          if (!ev.start?.dateTime) continue;
+          seenGcalIds.add(ev.id);
+          const mdaIdMatch = ev.description?.match(/\[mda_id:([^\]]+)\]/);
+          const alreadyById  = appuntamenti.find(a => a.gcalId === ev.id)
+                            || interventoExtra.find(a => a.gcalId === ev.id);
+          const alreadyByTag = mdaIdMatch && (
+            appuntamenti.find(a => a.id === mdaIdMatch[1])
+            || interventoExtra.find(a => a.id === mdaIdMatch[1])
+          );
+          const existing = alreadyById || alreadyByTag;
+          const evAllegati = _parseAllegatiFromDesc(ev.description);
+          const evCompletato = ev.description?.includes('✅ COMPLETATO') || false;
+          const evDateStr = ev.start.dateTime.split('T')[0];
+          const evTimeStr = ev.start.dateTime.split('T')[1].slice(0,5);
+          const evTimeEnd = ev.end?.dateTime?.split('T')[1]?.slice(0,5) || '';
+          const cidMatch = ev.description?.match(/\[mda_cid:([^\]]+)\]/);
+          const clienteM = CLIENTI.find(c => ev.summary?.includes(c.nome) || ev.summary?.includes(c.codice||'XXX'));
+          const resolvedClienteId = cidMatch?.[1] || clienteM?.id || '';
+          const resolvedClienteNome = clienteM?.nome || (resolvedClienteId ? CLIENTI.find(c=>c.id===resolvedClienteId)?.nome : '') || ev.summary || '';
+          const evTipo = ev.description?.match(/Tipo:\s*([^\n\[]+)/)?.[1]?.trim() || '';
+          // Nota vera dell'appuntamento: testo dopo "Note:" fino al prossimo marcatore (✅ COMPLETATO / [mda_…])
+          const evNoteReal = (ev.description || '').match(/(?:^|\n)Note:\s*([\s\S]*?)(?=\n✅ COMPLETATO|\n\[mda_|$)/)?.[1]?.trim() || '';
+          const evSquadMatch = ev.description?.match(/\[mda_squad:([^\]]+)\]/);
+          const evSquad = evSquadMatch ? evSquadMatch[1].split(',').map(x => x.trim()).filter(Boolean) : null;
+
+          if (existing) {
+            // Allinea tutto ciò che un altro admin può aver cambiato
+            let changed = false;
+            if (existing.gcalId !== ev.id)          { existing.gcalId = ev.id; changed = true; }
+            if (existing.tecnico !== techId)        { existing.tecnico = techId; changed = true; }
+            if (existing.data !== evDateStr)        { existing.data = evDateStr; changed = true; }
+            if (existing.ora !== evTimeStr)         { existing.ora = evTimeStr; changed = true; }
+            if (evTimeEnd && existing.ora_fine !== evTimeEnd) { existing.ora_fine = evTimeEnd; changed = true; }
+            if (evTipo && existing.tipo_intervento !== evTipo) { existing.tipo_intervento = evTipo; changed = true; }
+            if ((existing.note || '') !== evNoteReal && /(?:^|\n)Note:/.test(ev.description || '')) { existing.note = evNoteReal; changed = true; }
+            if (resolvedClienteId && existing.clienteId !== resolvedClienteId) { existing.clienteId = resolvedClienteId; existing.clienteNome = resolvedClienteNome; changed = true; }
+            if (JSON.stringify(existing.allegati||[]) !== JSON.stringify(evAllegati)) { existing.allegati = evAllegati; changed = true; }
+            if (!!existing.completato !== evCompletato) { existing.completato = evCompletato; changed = true; }
+            if (evSquad && JSON.stringify(existing.squadra||[]) !== JSON.stringify(evSquad)) { existing.squadra = evSquad; changed = true; }
+            if (changed) { needsSave = true; updated++; }
+            continue;
+          }
+          appuntamenti.push({
+            id: 'gcal_' + ev.id, gcalId: ev.id,
+            tecnico: techId, data: evDateStr, ora: evTimeStr, ora_fine: evTimeEnd,
+            clienteId: resolvedClienteId, clienteNome: resolvedClienteNome,
+            tipo_intervento: evTipo,
+            note: evNoteReal,
+            ...(evSquad ? { squadra: evSquad } : {}),
+            allegati: evAllegati,
+            completato: evCompletato,
+            source: 'gcal'
+          });
+          imported++;
+        }
+      } catch(e) { allOk = false; console.warn('GCal import error', techId, e); }
+    }
+
+    // Rimuovi gli appuntamenti cancellati da un altro admin (presenti in app con gcalId ma non più su Calendar).
+    // Solo se TUTTI i calendari sono stati letti correttamente; nessuna rimozione per appuntamenti appena creati.
+    let removed = 0;
+    if (allOk && seenGcalIds.size > 0) {
+      const _winMin = Date.now() - 30*86400000;
+      const _winMax = Date.now() + 120*86400000;
+      const _inWin = (a) => { const d = new Date(a.data).getTime(); return d >= _winMin && d <= _winMax; };
+      const _recent = (a) => a.creato && (Date.now() - new Date(a.creato).getTime()) < 2*3600000;
+      const _stale = (a) => a.gcalId && !seenGcalIds.has(a.gcalId) && _inWin(a) && !_recent(a);
+      const prev = appuntamenti.length + interventoExtra.length;
+      appuntamenti    = appuntamenti.filter(a => !_stale(a));
+      interventoExtra = interventoExtra.filter(a => !_stale(a));
+      removed = prev - (appuntamenti.length + interventoExtra.length);
+      if (removed > 0) needsSave = true;
+    }
+
+    if (imported > 0 || needsSave) {
+      saveAppuntamenti(); saveExtra();
+      renderHome(); renderAgendaList();
+    }
+    const ora = new Date().toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'});
+    const parts = [];
+    if (imported) parts.push(`${imported} nuovi`);
+    if (updated)  parts.push(`${updated} aggiornati`);
+    if (removed)  parts.push(`${removed} rimossi`);
+    if (info) info.textContent = `Ultima sync: ${ora}${parts.length ? ' · ' + parts.join(', ') : ' · nessuna novità'}${allOk ? '' : ' · ⚠ alcuni calendari non letti'}`;
+    if (parts.length) toast(`⬇ Calendar: ${parts.join(', ')}`);
+    else if (!silent) toast(allOk ? '✅ Agenda già aggiornata' : '⚠️ Alcuni calendari non letti');
+  } catch(e) {
+    console.warn('gcalImport error', e);
+    if (info && !silent) info.textContent = 'Errore di sincronizzazione';
+  } finally {
+    _gcalImportRunning = false;
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -6298,7 +6388,7 @@ function generaOreAdPersonam() {
 /* ═══════════════════════════════════════════════════════════
    VERSIONE APP — controllo aggiornamento cache
 ═══════════════════════════════════════════════════════════ */
-const _APP_VERSION = '2.72'; // v2.71 checkbox "Cliente non presente" nel rapportino; v2.72 nuovo cliente W001 (migrazione _CLIENTI_NUOVI). v2.70: auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
+const _APP_VERSION = '2.73'; // v2.73 sync agenda admin (aggiorna/rimuove appuntamenti modificati da altro admin, auto-sync 5 min) + sync presenze Drive più veloce; v2.72 W001; v2.71 checkbox "Cliente non presente" nel rapportino; v2.72 nuovo cliente W001 (migrazione _CLIENTI_NUOVI). v2.70: auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
 
 // ── Ripresa da background (v2.70) ─────────────────────────────────────────────
 // Quando l'app torna in primo piano (es. dopo ore in background su iOS/Android),
@@ -6318,7 +6408,9 @@ document.addEventListener('visibilitychange', () => {
   const calExp = parseInt(localStorage.getItem('mda_gcal_exp') || '0');
   if (!_gcalToken || calExp < Date.now() + 60000) {
     _gcalTryRestore();
-  } else if (!currentTech.isAdmin) {
+  } else if (currentTech.isAdmin) {
+    gcalImport(true); // v2.73: admin → allinea l'agenda con Calendar all'apertura/ritorno in primo piano
+  } else {
     techCalSync(); // token valido → aggiorna l'agenda in background senza popup
   }
 });
