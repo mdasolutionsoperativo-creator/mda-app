@@ -1253,7 +1253,8 @@ let CLIENTI = JSON.parse(localStorage.getItem('mda_clienti') || JSON.stringify([
 // localStorage ('mda_clienti'), altrimenti l'elenco di default nel codice non verrebbe mai riletto.
 // Per aggiungere un cliente in futuro basta inserirlo qui: se l'id manca viene accodato (prima di VARIE).
 const _CLIENTI_NUOVI = [
-  { id: 'W001', codice: 'W 001', nome: "Dispensa Emilia Legnano", indirizzo: "Via Saronnese 39, 20025 Legnano (MI)" }
+  { id: 'W001', codice: 'W 001', nome: "Dispensa Emilia Legnano", indirizzo: "Via Saronnese 39, 20025 Legnano (MI)" },
+  { id: 'M547', codice: 'M 547', nome: "AQUA-HABITA Italia S.r.l.", indirizzo: "Via Triulziana 10, 20097 San Donato Milanese (MI)" }
 ];
 (function _aggiungiNuoviClienti() {
   let changed = false;
@@ -2790,14 +2791,18 @@ function renderRappListaRecenti() {
       el.innerHTML = '<div style="padding:12px 14px;font-size:12px;color:#94a3b8;text-align:center">Nessun rapportino registrato</div>';
       return;
     }
-    el.innerHTML = `<div style="padding:6px 14px 2px;font-size:11px;color:#94a3b8;font-style:italic">${miei.length} rapportino/i — ${labelPeriodo}</div>` +
+    const _nonSuDrive = GCAL.DRIVE_FOLDER_ID ? miei.filter(r => !r.driveUrl).length : 0;
+    const _avvisoDrive = _nonSuDrive
+      ? `<div style="margin:6px 14px 2px;padding:8px 10px;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;font-size:12px;color:#92400e;display:flex;align-items:center;justify-content:space-between;gap:8px"><span>⚠ ${_nonSuDrive} rapportino/i non ancora su Drive</span><button onclick="rappReinviaTutti()" style="background:#f59e0b;color:#fff;border:none;border-radius:8px;padding:5px 10px;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap">↻ Reinvia tutti</button></div>`
+      : '';
+    el.innerHTML = _avvisoDrive + `<div style="padding:6px 14px 2px;font-size:11px;color:#94a3b8;font-style:italic">${miei.length} rapportino/i — ${labelPeriodo}</div>` +
       miei.map(r => {
       const cliente = (CLIENTI.find(c => c.id === r.cliente) || {}).nome || r.cliente || '?';
       const data = r.data ? r.data.split('-').reverse().join('/') : '?';
       const num = r.numero != null ? _fmtRappNum(r.tecnico, r.numero) : '';
       const driveLink = r.driveUrl
         ? `<a href="${r.driveUrl}" target="_blank" style="display:inline-flex;align-items:center;gap:3px;font-size:11px;color:#6366f1;text-decoration:none;background:#eef2ff;border-radius:5px;padding:3px 8px;white-space:nowrap">↗ PDF</a>`
-        : '';
+        : (GCAL.DRIVE_FOLDER_ID ? `<button onclick="rappReinvia('${r.id}')" style="background:#fef3c7;color:#b45309;border:1px solid #fcd34d;border-radius:8px;padding:5px 9px;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap">⚠ Non su Drive · ↻ Reinvia</button>` : '');
       return `<div id="rapp-item-${r.id}" style="display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid #f1f5f9;gap:8px">
         <div style="min-width:0;flex:1">
           <div style="font-size:12px;font-weight:700;color:#1e293b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${cliente}</div>
@@ -3256,12 +3261,15 @@ async function generaPDF() {
     tipo: tipoEl ? tipoEl.dataset.val : '-',
     statoImpianto,
     creato: new Date().toISOString(),
+    pdfName: filename, // v2.74: nome del PDF su Drive (serve per il reinvio/collegamento)
     allegati: _rappAllegatiPending.length ? [..._rappAllegatiPending] : undefined,
     clienteNonPresente: clienteNonPresente || undefined
   };
   const archivio = JSON.parse(localStorage.getItem('mda_rapportini') || '[]');
   archivio.push(rapp);
   localStorage.setItem('mda_rapportini', JSON.stringify(archivio));
+  // v2.74: conserva il PDF (con la firma del cliente) sul dispositivo finché Drive non lo conferma.
+  await _pdfPut(rapp.id, filename, pdfBlob);
 
   // Upload automatico su Google Drive (PDF + JSON metadata insieme)
   // FIX v2.69: il rapp è già salvato, quindi il JSON sidecar viene accodato assieme
@@ -3269,16 +3277,16 @@ async function generaPDF() {
   // che entrambi vengano caricati al rinnovamento del token.
   if (GCAL.DRIVE_FOLDER_ID) {
     if (_driveToken) {
-      uploadRapportinoDrive(pdfBlob, filename);
+      uploadRapportinoDrive(pdfBlob, filename, false, rapp.id);
       uploadRappMetaDrive(rapp); // JSON sidecar — immediato
     } else if (_driveTokenClient) {
-      _pendingRappDriveUpload = { blob: pdfBlob, name: filename };
+      _pendingRappDriveUpload = { blob: pdfBlob, name: filename, recId: rapp.id };
       _pendingRappMetaUpload = rapp; // JSON sidecar — in attesa token
       toast('☁️ Connetti Drive per caricare il rapportino…');
       // Usa prompt:'consent' per mostrare il popup Google anche se il silent reconnect fallirebbe
       _driveTokenClient.requestAccessToken({ prompt: 'consent' });
     } else {
-      toast('⚠️ Drive non connesso — PDF salvato solo in locale');
+      toast('⚠️ Drive non connesso — PDF conservato sul dispositivo, lo reinvio appena Drive è connesso');
     }
   }
 
@@ -3428,11 +3436,12 @@ function gisLoaded() {
       else { toast('☁️ Google Drive connesso!'); }
       // Aggiorna il modal appuntamento aperto (se presente) per mostrare il pulsante allegati
       if (_openApptModalId) openApptModal(_openApptModalId);
+      setTimeout(() => { try { _pdfQueueKick(); } catch(e) {} }, 2500); // v2.74: reinvia PDF rimasti sul dispositivo
       // Upload rapportino in sospeso (se il PDF è stato generato prima della connessione Drive)
       if (_pendingRappDriveUpload) {
-        const { blob, name } = _pendingRappDriveUpload;
+        const { blob, name, recId } = _pendingRappDriveUpload;
         _pendingRappDriveUpload = null;
-        uploadRapportinoDrive(blob, name);
+        uploadRapportinoDrive(blob, name, false, recId || null);
       }
       // FIX v2.69: carica anche il JSON sidecar in attesa (rapp_meta_*.json)
       // Questo era il bug principale: il PDF veniva accodato ma il JSON no,
@@ -3695,6 +3704,7 @@ function _driveTryRestore() {
     _driveToken = tok;
     driveUpdateUI(true);
     _scheduleTokenRefresh(exp); // v2.70: pianifica refresh automatico prima della scadenza
+    setTimeout(() => { try { _pdfQueueKick(); } catch(e) {} }, 2500); // v2.74
   } else if (currentTech && _driveTokenClient && GCAL.DRIVE_FOLDER_ID) {
     // Token assente o scaduto: richiedi silenziosamente.
     // hint: email del tecnico → Google salta il picker account.
@@ -4032,8 +4042,51 @@ function _driveTokenInvalid(reason) {
   if (reason) toast(reason);
 }
 
-async function uploadRapportinoDrive(pdfBlob, filename, _retried = false) {
-  if (!_driveToken) return; // non connesso, skip silenzioso
+// v2.74: wrapper anti-doppio-upload (stesso rapportino già in caricamento) attorno alla logica vera.
+const _upBusy = new Set();
+async function uploadRapportinoDrive(pdfBlob, filename, _retried = false, recId = null) {
+  const key = recId || filename;
+  if (_upBusy.has(key) && !_retried) return;
+  _upBusy.add(key);
+  try { return await _uploadRapportinoDriveInner(pdfBlob, filename, _retried, recId); }
+  finally { _upBusy.delete(key); }
+}
+
+/** Cerca nella cartella Drive un PDF con questo nome: restituisce {id,size,webViewLink} (il più grande) o null. */
+async function _driveFindPdfByName(filename) {
+  try {
+    const q = encodeURIComponent(`name='${String(filename).replace(/\\/g,'\\\\').replace(/'/g, "\\'")}' and '${GCAL.DRIVE_FOLDER_ID}' in parents and trashed=false`);
+    const resp = await _swFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,size,webViewLink)&pageSize=5`, {
+      headers: { Authorization: `Bearer ${_driveToken}` }
+    });
+    if (!resp.ok) return null;
+    const d = await resp.json();
+    return (d.files || []).sort((a, b) => parseInt(b.size || '0') - parseInt(a.size || '0'))[0] || null;
+  } catch(e) { return null; }
+}
+
+/** Collega il PDF su Drive al record giusto (per id, altrimenti per nome/numero) e libera la copia locale. */
+function _rappLinkDrive(recId, filename, file) {
+  try {
+    const archivio = JSON.parse(localStorage.getItem('mda_rapportini') || '[]');
+    let target = recId ? archivio.find(r => r.id === recId) : null;
+    if (!target) target = archivio.find(r => r.pdfName && r.pdfName === filename)
+                      || archivio.find(r => r.numero != null && r.tecnico && String(filename).includes(_fmtRappNum(r.tecnico, r.numero)));
+    if (target) {
+      target.driveUrl = file.webViewLink || file.webContentLink || '';
+      target.driveId  = file.id;
+      delete target.driveStub;
+      localStorage.setItem('mda_rapportini', JSON.stringify(archivio));
+      _pdfDel(target.id);
+    }
+  } catch(e) { console.warn('_rappLinkDrive', e); }
+  _drivePendingRemove(filename);
+  _driveShowPendingBadge();
+  try { renderRappListaRecenti(); } catch(e) {}
+}
+
+async function _uploadRapportinoDriveInner(pdfBlob, filename, _retried, recId) {
+  if (!_driveToken) return; // non connesso: il PDF resta sul dispositivo e viene reinviato appena Drive è connesso (v2.74)
   if (!GCAL.DRIVE_FOLDER_ID) return; // non configurato
   // Guard: non caricare un PDF vuoto/corrotto (evita stub da 0 byte su Drive)
   if (!pdfBlob || pdfBlob.size < 1000) {
@@ -4047,48 +4100,69 @@ async function uploadRapportinoDrive(pdfBlob, filename, _retried = false) {
   //   Step 2: carica il contenuto binario (PDF) con PATCH
   // _swFetch() bypassa il bug WKWebView su iOS usando il canale postMessage del SW
 
-  let _uploadStep = 'step1';
+  let _uploadStep = 'step0';
+  let fileId = null, reused = false;
   try {
-    // ── STEP 1: crea il record metadati ──────────────────────────────
-    const metaResp = await _swFetch('https://www.googleapis.com/drive/v3/files', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${_driveToken}`, 'Content-Type': 'application/json' },
-      body: new Blob([JSON.stringify({ name: filename, parents: [GCAL.DRIVE_FOLDER_ID], mimeType: 'application/pdf' })], { type: 'application/json' })
-    });
-
-    if (!metaResp.ok) {
-      const err = await metaResp.json().catch(() => ({}));
-      console.error('Drive create error', metaResp.status, err);
-      if (metaResp.status === 401 && !_retried) {
-        // Token scaduto → tenta refresh silenzioso e riprova una volta
-        try {
-          await _driveSilentRefresh();
-          return uploadRapportinoDrive(pdfBlob, filename, true);
-        } catch (e) {
-          _driveTokenInvalid('⚠️ Sessione Drive scaduta — premi "Connetti Drive"');
+    // ── STEP 0 (v2.74): niente duplicati ─────────────────────────────
+    // Se su Drive c'è già un PDF valido con questo nome → basta collegarlo.
+    // Se c'è un file vuoto (stub di un upload fallito) → lo riempiamo invece di crearne un altro.
+    try {
+      const rec0 = recId ? JSON.parse(localStorage.getItem('mda_rapportini') || '[]').find(r => r.id === recId) : null;
+      if (rec0?.driveStub) { fileId = rec0.driveStub; reused = true; }
+      else {
+        const found = await _driveFindPdfByName(filename);
+        if (found && parseInt(found.size || '0') > 500) {
+          _rappLinkDrive(recId, filename, found);
+          toast('☁️ Rapportino già presente su Drive — collegato');
+          return;
         }
-      } else if (metaResp.status === 401) {
-        _driveTokenInvalid('⚠️ Sessione Drive scaduta — premi "Connetti Drive"');
-      } else if (metaResp.status === 403) {
-        _driveTokenInvalid(null);
-        if (_driveTokenClient) {
-          _pendingRappDriveUpload = { blob: pdfBlob, name: filename };
-          toast('☁️ Serve una nuova autorizzazione Drive — tocca OK nel popup Google…');
-          try { _driveTokenClient.requestAccessToken({ prompt: 'consent', hint: currentTech?.email || '' }); } catch(ex) {
-            _pendingRappDriveUpload = null;
-            toast('⚠️ Drive non autorizzato — rapportino salvato solo localmente');
+        if (found) { fileId = found.id; reused = true; }
+      }
+    } catch(e0) { console.warn('step0 skipped', e0); fileId = null; reused = false; }
+
+    // ── STEP 1: crea il record metadati ──────────────────────────────
+    _uploadStep = 'step1';
+    if (!fileId) {
+      const metaResp = await _swFetch('https://www.googleapis.com/drive/v3/files', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${_driveToken}`, 'Content-Type': 'application/json' },
+        body: new Blob([JSON.stringify({ name: filename, parents: [GCAL.DRIVE_FOLDER_ID], mimeType: 'application/pdf' })], { type: 'application/json' })
+      });
+
+      if (!metaResp.ok) {
+        const err = await metaResp.json().catch(() => ({}));
+        console.error('Drive create error', metaResp.status, err);
+        if (metaResp.status === 401 && !_retried) {
+          // Token scaduto → tenta refresh silenzioso e riprova una volta
+          try {
+            await _driveSilentRefresh();
+            return uploadRapportinoDrive(pdfBlob, filename, true, recId);
+          } catch (e) {
+            _driveTokenInvalid('⚠️ Sessione Drive scaduta — premi "Connetti Drive"');
+          }
+        } else if (metaResp.status === 401) {
+          _driveTokenInvalid('⚠️ Sessione Drive scaduta — premi "Connetti Drive"');
+        } else if (metaResp.status === 403) {
+          _driveTokenInvalid(null);
+          if (_driveTokenClient) {
+            _pendingRappDriveUpload = { blob: pdfBlob, name: filename, recId: recId || null };
+            toast('☁️ Serve una nuova autorizzazione Drive — tocca OK nel popup Google…');
+            try { _driveTokenClient.requestAccessToken({ prompt: 'consent', hint: currentTech?.email || '' }); } catch(ex) {
+              _pendingRappDriveUpload = null;
+              toast('⚠️ Drive non autorizzato — rapportino conservato, potrai reinviarlo dalla lista');
+            }
+          } else {
+            toast('⚠️ Drive: permessi insufficienti (403) — vai in Impostazioni e riconnetti');
           }
         } else {
-          toast('⚠️ Drive: permessi insufficienti (403) — vai in Impostazioni e riconnetti');
+          toast(`⚠️ Drive errore (${metaResp.status}) — rapportino conservato: potrai reinviarlo dalla lista`);
         }
-      } else {
-        toast(`⚠️ Drive errore (${metaResp.status}) — rapportino salvato solo localmente`);
+        return;
       }
-      return;
-    }
 
-    const created = await metaResp.json();
-    const fileId = created.id;
+      const created = await metaResp.json();
+      fileId = created.id;
+    }
 
     // ── STEP 2: carica il contenuto PDF (con verifica size + retry) ──────
     _uploadStep = 'step2';
@@ -4124,6 +4198,18 @@ async function uploadRapportinoDrive(pdfBlob, filename, _retried = false) {
         } else {
           const err2 = await uploadResp.json().catch(() => ({}));
           console.error(`Drive upload error ${uploadResp.status} al tentativo ${attempt}`, err2);
+          if (reused && uploadResp.status === 404) {
+            // Il file vuoto da riempire non esiste più → creane uno nuovo
+            reused = false;
+            try {
+              const m2 = await _swFetch('https://www.googleapis.com/drive/v3/files', {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${_driveToken}`, 'Content-Type': 'application/json' },
+                body: new Blob([JSON.stringify({ name: filename, parents: [GCAL.DRIVE_FOLDER_ID], mimeType: 'application/pdf' })], { type: 'application/json' })
+              });
+              if (m2.ok) fileId = (await m2.json()).id;
+            } catch(e2) { console.warn('ricreazione file fallita', e2); }
+          }
         }
       } catch (stepErr) {
         console.error(`Drive upload exception al tentativo ${attempt}:`, stepErr);
@@ -4135,24 +4221,16 @@ async function uploadRapportinoDrive(pdfBlob, filename, _retried = false) {
     if (uploadOk && file) {
       console.log('Drive upload OK:', file.webViewLink, 'size:', file.size);
       toast('☁️ Rapportino caricato su Drive!');
-      // Aggiorna il link nell'archivio locale
-      const archivio = JSON.parse(localStorage.getItem('mda_rapportini') || '[]');
-      if (archivio.length > 0) {
-        archivio[archivio.length - 1].driveUrl = file.webViewLink || file.webContentLink || '';
-        archivio[archivio.length - 1].driveId  = file.id;
-        localStorage.setItem('mda_rapportini', JSON.stringify(archivio));
-      }
-      // Rimuovi dalla coda in sospeso se c'era (upload riuscito dopo retry)
-      _drivePendingRemove(filename);
-      _driveShowPendingBadge();
+      // Collega il link al record GIUSTO (per id) e libera la copia locale del PDF
+      _rappLinkDrive(recId, filename, file);
     } else {
       // Tutti i tentativi falliti — elimina il file stub vuoto da Drive
       _swFetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
         method: 'DELETE', headers: { Authorization: `Bearer ${_driveToken}` }
       }).catch(() => {});
-      // Salva in coda persistente per retry futuro
+      // Salva in coda persistente per retry futuro (il PDF resta anche nell'archivio locale)
       _drivePendingAdd(filename, pdfBlob).then(_driveShowPendingBadge);
-      toast('⚠️ Upload fallito (file vuoto su Drive) — rapportino in coda. Riprova dal tab Rapportino.');
+      toast('⚠️ Upload fallito (file vuoto su Drive) — rapportino conservato, verrà reinviato automaticamente');
     }
 
   } catch (e) {
@@ -4160,9 +4238,9 @@ async function uploadRapportinoDrive(pdfBlob, filename, _retried = false) {
     if (_uploadStep === 'step2') {
       // Step2 fallito con eccezione → salva in coda
       _drivePendingAdd(filename, pdfBlob).then(_driveShowPendingBadge);
-      toast(`⚠️ Upload Drive fallito — rapportino in coda`);
+      toast(`⚠️ Upload Drive fallito — rapportino conservato, verrà reinviato automaticamente`);
     } else {
-      toast(`⚠️ Upload Drive fallito [${_uploadStep}] — ${e?.message || 'errore di rete'}`);
+      toast(`⚠️ Upload Drive fallito [${_uploadStep}] — ${e?.message || 'errore di rete'} (potrai reinviarlo dalla lista)`);
     }
   }
 }
@@ -4245,6 +4323,199 @@ async function drivePendingRetry() {
   } else {
     toast(`⚠️ Ancora ${remaining} rapportino${remaining > 1 ? 'i' : ''} non caricato${remaining > 1 ? 'i' : ''} — riprova più tardi`);
   }
+}
+
+/* ═══════════════════════════════════════════════════════════
+   ARCHIVIO LOCALE PDF + REINVIO SU DRIVE (v2.74)
+   Il PDF di ogni rapportino (con la firma del cliente) viene conservato sul dispositivo
+   (IndexedDB) FINCHÉ Drive non conferma il caricamento. Così nessun rapportino resta
+   "inviato" solo a parole: se l'upload fallisce (rete, token, errore Drive) viene
+   riprovato in automatico, oppure reinviato a mano con "↻ Reinvia" dalla lista.
+═══════════════════════════════════════════════════════════ */
+const _PDFDB_NAME = 'mda_pdfstore', _PDFDB_STORE = 'pdfs';
+
+function _pdfDbOpen() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error('IndexedDB non disponibile')); return; }
+    const req = indexedDB.open(_PDFDB_NAME, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore(_PDFDB_STORE, { keyPath: 'id' }); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function _pdfPut(id, filename, blob) {
+  try {
+    const buf = await blob.arrayBuffer();
+    const db = await _pdfDbOpen();
+    await new Promise((res, rej) => {
+      const tx = db.transaction(_PDFDB_STORE, 'readwrite');
+      tx.objectStore(_PDFDB_STORE).put({ id, filename, type: blob.type || 'application/pdf', buf, ts: Date.now() });
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+      tx.onabort = () => rej(tx.error);
+    });
+    db.close();
+    return true;
+  } catch(e) { console.warn('_pdfPut failed', e); return false; }
+}
+async function _pdfGet(id) {
+  try {
+    const db = await _pdfDbOpen();
+    const rec = await new Promise((res, rej) => {
+      const rq = db.transaction(_PDFDB_STORE, 'readonly').objectStore(_PDFDB_STORE).get(id);
+      rq.onsuccess = () => res(rq.result || null);
+      rq.onerror = () => rej(rq.error);
+    });
+    db.close();
+    return rec ? { filename: rec.filename, blob: new Blob([rec.buf], { type: rec.type || 'application/pdf' }) } : null;
+  } catch(e) { return null; }
+}
+async function _pdfDel(id) {
+  try {
+    const db = await _pdfDbOpen();
+    await new Promise(res => {
+      const tx = db.transaction(_PDFDB_STORE, 'readwrite');
+      tx.objectStore(_PDFDB_STORE).delete(id);
+      tx.oncomplete = () => res(); tx.onerror = () => res(); tx.onabort = () => res();
+    });
+    db.close();
+  } catch(e) {}
+}
+async function _pdfAllIds() {
+  try {
+    const db = await _pdfDbOpen();
+    const keys = await new Promise((res, rej) => {
+      const rq = db.transaction(_PDFDB_STORE, 'readonly').objectStore(_PDFDB_STORE).getAllKeys();
+      rq.onsuccess = () => res(rq.result || []);
+      rq.onerror = () => rej(rq.error);
+    });
+    db.close();
+    return keys;
+  } catch(e) { return []; }
+}
+
+/** Nome del PDF su Drive, ricostruito come in generaPDF() (per i rapportini creati prima della v2.74). */
+function _rappPdfNameFor(r) {
+  if (r.pdfName) return r.pdfName;
+  const c = CLIENTI.find(x => x.id === r.cliente);
+  const nomeCliente = (c ? c.nome : 'Cliente').replace(/[^a-zA-Z0-9À-ÿ]/g, '_').replace(/_+/g, '_');
+  const commessaPrefix = r.commessa ? String(r.commessa).replace(/[^a-zA-Z0-9]/g, '_') + '_' : '';
+  return `${r.data}_${commessaPrefix}${nomeCliente}_${_fmtRappNum(r.tecnico, r.numero)}.pdf`;
+}
+
+/** Riallinea i rapportini del tecnico corrente con i PDF realmente presenti su Drive (ultimi 45 giorni):
+ *  - PDF valido su Drive ma link perso nell'app → ripristina il link;
+ *  - file vuoto (0 byte) su Drive → lo segna per essere riempito al reinvio.
+ *  Restituisce quanti link sono stati ripristinati. */
+async function _rappDriveReconcile() {
+  if (!_driveToken || !GCAL.DRIVE_FOLDER_ID || !currentTech) return 0;
+  const cutoff = new Date(Date.now() - 45*86400000).toISOString().split('T')[0];
+  const mancanti = JSON.parse(localStorage.getItem('mda_rapportini') || '[]')
+    .filter(r => !r.driveUrl && r.tecnico === currentTech.id && r.numero != null && (r.data || '') >= cutoff);
+  if (!mancanti.length) return 0;
+  const map = new Map();
+  let pageToken = '';
+  try {
+    do {
+      const q = encodeURIComponent(`'${GCAL.DRIVE_FOLDER_ID}' in parents and mimeType='application/pdf' and trashed=false`);
+      const url = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,name,size,webViewLink)&pageSize=1000${pageToken ? '&pageToken=' + pageToken : ''}`;
+      const resp = await _swFetch(url, { headers: { Authorization: `Bearer ${_driveToken}` } });
+      if (!resp.ok) return 0;
+      const d = await resp.json();
+      (d.files || []).forEach(f => {
+        const m = /MDA-\d{4}-[A-Z]{2}-\d{4}/.exec(f.name || '');
+        if (!m) return;
+        const prev = map.get(m[0]);
+        if (!prev || parseInt(f.size || '0') > parseInt(prev.size || '0')) map.set(m[0], f);
+      });
+      pageToken = d.nextPageToken || '';
+    } while (pageToken);
+  } catch(e) { console.warn('reconcile list failed', e); return 0; }
+
+  // Rileggi l'archivio ora (potrebbe essere cambiato durante la richiesta) e applica per id
+  const archivio = JSON.parse(localStorage.getItem('mda_rapportini') || '[]');
+  const ids = new Set(mancanti.map(r => r.id));
+  let linked = 0, touched = false;
+  for (const r of archivio) {
+    if (!ids.has(r.id) || r.driveUrl) continue;
+    const f = map.get(_fmtRappNum(r.tecnico, r.numero));
+    if (!f) continue;
+    if (parseInt(f.size || '0') > 500) { r.driveUrl = f.webViewLink || ''; r.driveId = f.id; delete r.driveStub; linked++; touched = true; }
+    else if (r.driveStub !== f.id) { r.driveStub = f.id; touched = true; }
+  }
+  if (touched) localStorage.setItem('mda_rapportini', JSON.stringify(archivio));
+  if (linked) { try { renderRappListaRecenti(); } catch(e) {} }
+  return linked;
+}
+
+/** Reinvia in automatico tutti i PDF conservati sul dispositivo e non ancora confermati da Drive. */
+let _pdfKickRunning = false;
+async function _pdfQueueKick() {
+  if (_pdfKickRunning || !_driveToken || !GCAL.DRIVE_FOLDER_ID || !currentTech) return;
+  _pdfKickRunning = true;
+  try {
+    await _rappDriveReconcile();
+    const ids = await _pdfAllIds();
+    for (const id of ids) {
+      if (!_driveToken) break;
+      const rec = JSON.parse(localStorage.getItem('mda_rapportini') || '[]').find(r => r.id === id);
+      if (!rec || rec.driveUrl) { await _pdfDel(id); continue; } // già su Drive o rapportino eliminato
+      const saved = await _pdfGet(id);
+      if (!saved) continue;
+      await uploadRapportinoDrive(saved.blob, saved.filename, false, id);
+    }
+  } catch(e) { console.warn('_pdfQueueKick', e); }
+  finally { _pdfKickRunning = false; }
+}
+setInterval(() => { if (_driveToken && currentTech) _pdfQueueKick(); }, 3 * 60 * 1000);
+
+/** Pulsante "↻ Reinvia" accanto a un rapportino non presente su Drive. */
+async function rappReinvia(id) {
+  const r = JSON.parse(localStorage.getItem('mda_rapportini') || '[]').find(x => x.id === id);
+  if (!r) return;
+  if (!_driveToken) {
+    toast('☁️ Connetti Drive per reinviare il rapportino');
+    if (_driveTokenClient) { try { _driveTokenClient.requestAccessToken({ prompt: '', hint: currentTech?.email || '' }); } catch(e) {} }
+    return;
+  }
+  toast('⏳ Controllo su Drive…');
+  await _rappDriveReconcile();
+  const r2 = JSON.parse(localStorage.getItem('mda_rapportini') || '[]').find(x => x.id === id);
+  if (r2?.driveUrl) { toast('✅ Il rapportino era già su Drive: collegamento ripristinato'); renderRappListaRecenti(); return; }
+  const saved = await _pdfGet(id);
+  if (saved) {
+    toast('⏳ Reinvio su Drive…');
+    await uploadRapportinoDrive(saved.blob, saved.filename, false, id);
+    renderRappListaRecenti();
+    return;
+  }
+  // Il PDF originale non è stato conservato (rapportino creato prima della v2.74): serve il file salvato sul dispositivo.
+  // Il selettore file deve partire da un tocco diretto dell'utente (iOS): mostro un pulsante "Scegli PDF".
+  const btns = document.getElementById('rapp-item-btns-' + id);
+  if (btns) {
+    btns.innerHTML = `<label style="background:#4f46e5;color:#fff;border-radius:8px;padding:6px 10px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap">📎 Scegli PDF<input type="file" accept="application/pdf,.pdf" style="display:none" onchange="rappReinviaFile('${id}', this)"></label>
+      <button onclick="renderRappListaRecenti()" style="background:#e2e8f0;color:#475569;border:none;border-radius:8px;padding:5px 10px;font-size:11px;cursor:pointer">Annulla</button>`;
+  }
+  toast('📎 Seleziona il PDF originale di questo rapportino (quello con la firma del cliente)');
+}
+
+async function rappReinviaFile(id, inp) {
+  const f = inp?.files && inp.files[0];
+  if (!f) return;
+  const r = JSON.parse(localStorage.getItem('mda_rapportini') || '[]').find(x => x.id === id);
+  if (!r) return;
+  if (f.size < 1000) { toast('⚠️ Il file selezionato è vuoto o non valido'); renderRappListaRecenti(); return; }
+  toast('⏳ Carico su Drive…');
+  await uploadRapportinoDrive(f, _rappPdfNameFor(r), false, id);
+  renderRappListaRecenti();
+}
+
+/** "Reinvia tutti": riprova subito tutti i PDF conservati sul dispositivo. */
+async function rappReinviaTutti() {
+  if (!_driveToken) { toast('☁️ Connetti Drive per reinviare i rapportini'); return; }
+  toast('⏳ Reinvio in corso…');
+  await _pdfQueueKick();
+  renderRappListaRecenti();
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -6388,7 +6659,7 @@ function generaOreAdPersonam() {
 /* ═══════════════════════════════════════════════════════════
    VERSIONE APP — controllo aggiornamento cache
 ═══════════════════════════════════════════════════════════ */
-const _APP_VERSION = '2.73'; // v2.73 sync agenda admin (aggiorna/rimuove appuntamenti modificati da altro admin, auto-sync 5 min) + sync presenze Drive più veloce; v2.72 W001; v2.71 checkbox "Cliente non presente" nel rapportino; v2.72 nuovo cliente W001 (migrazione _CLIENTI_NUOVI). v2.70: auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
+const _APP_VERSION = '2.74'; // v2.74 PDF rapportini conservati sul dispositivo + Reinvia su Drive + collegamento per id; v2.73 sync agenda admin (aggiorna/rimuove appuntamenti modificati da altro admin, auto-sync 5 min) + sync presenze Drive più veloce; v2.72 W001; v2.71 checkbox "Cliente non presente" nel rapportino; v2.72 nuovo cliente W001 (migrazione _CLIENTI_NUOVI). v2.70: auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
 
 // ── Ripresa da background (v2.70) ─────────────────────────────────────────────
 // Quando l'app torna in primo piano (es. dopo ore in background su iOS/Android),
@@ -6413,6 +6684,7 @@ document.addEventListener('visibilitychange', () => {
   } else {
     techCalSync(); // token valido → aggiorna l'agenda in background senza popup
   }
+  if (_driveToken) setTimeout(() => { try { _pdfQueueKick(); } catch(e) {} }, 1500); // v2.74
 });
 
 // ── Helpers data plurigiornaliero ─────────────────────────
