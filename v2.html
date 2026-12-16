@@ -1246,9 +1246,26 @@ let CLIENTI = JSON.parse(localStorage.getItem('mda_clienti') || JSON.stringify([
   { id: 'F001', codice: 'F 001', nome: "IRICE2", indirizzo: "Via Grandi 10, San Donato Milanese (MI)" },
   { id: 'F002', codice: 'F 002', nome: "Cambielli S.p.A.", indirizzo: "Via della Liberazione 14, Peschiera Borromeo (MI)" },
   { id: 'F003', codice: 'F 003', nome: "Comoli e Ferrari", indirizzo: "Via Piemonte 5/7, 20073 Opera (MI)" },
-  { id: 'W001', codice: 'W 001', nome: "Dispensa Emilia Legnano", indirizzo: "Via Saronnese 39, 20025 Legnano (MI)" },
   { id: 'VARIE', codice: 'VAR', nome: "VARIE", indirizzo: "" }
 ]));
+
+// Nuovi clienti (v2.72): vengono AGGIUNTI anche sui dispositivi che hanno già una lista salvata in
+// localStorage ('mda_clienti'), altrimenti l'elenco di default nel codice non verrebbe mai riletto.
+// Per aggiungere un cliente in futuro basta inserirlo qui: se l'id manca viene accodato (prima di VARIE).
+const _CLIENTI_NUOVI = [
+  { id: 'W001', codice: 'W 001', nome: "Dispensa Emilia Legnano", indirizzo: "Via Saronnese 39, 20025 Legnano (MI)" }
+];
+(function _aggiungiNuoviClienti() {
+  let changed = false;
+  _CLIENTI_NUOVI.forEach(n => {
+    if (!CLIENTI.some(c => c.id === n.id)) {
+      const i = CLIENTI.findIndex(c => c.id === 'VARIE');
+      if (i >= 0) CLIENTI.splice(i, 0, { ...n }); else CLIENTI.push({ ...n });
+      changed = true;
+    }
+  });
+  if (changed) try { localStorage.setItem('mda_clienti', JSON.stringify(CLIENTI)); } catch(e) {}
+})();
 
 // Migrazione anagrafica: aggiorna campi extra su dispositivi con localStorage già popolato
 (function _patchClienti() {
@@ -6281,7 +6298,7 @@ function generaOreAdPersonam() {
 /* ═══════════════════════════════════════════════════════════
    VERSIONE APP — controllo aggiornamento cache
 ═══════════════════════════════════════════════════════════ */
-const _APP_VERSION = '2.70'; // auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
+const _APP_VERSION = '2.72'; // v2.71 checkbox "Cliente non presente" nel rapportino; v2.72 nuovo cliente W001 (migrazione _CLIENTI_NUOVI). v2.70: auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
 
 // ── Ripresa da background (v2.70) ─────────────────────────────────────────────
 // Quando l'app torna in primo piano (es. dopo ore in background su iOS/Android),
