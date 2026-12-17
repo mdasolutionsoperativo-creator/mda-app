@@ -3218,9 +3218,7 @@ async function generaPDF() {
   doc.text('Generato il ' + new Date().toLocaleString('it-IT') + ' · Pag. 1 di 1', PW/2, PH - 4, {align:'center'});
 
   // Genera blob PDF unico — usato sia per il download locale che per Drive
-  const nomeCliente = (cliente ? cliente.nome : 'Cliente').replace(/[^a-zA-Z0-9À-ÿ]/g, '_').replace(/_+/g,'_');
-  const commessaPrefix = commessa ? commessa.replace(/[^a-zA-Z0-9]/g,'_') + '_' : '';
-  const filename = `${data}_${commessaPrefix}${nomeCliente}_${numRapp}.pdf`;
+  const filename = _rappPdfFilename(data, cliente, commessa, numRapp);
   const pdfBlob = doc.output('blob');
 
   // Download locale — su iOS usa Web Share API (pannello nativo Condividi/Salva)
@@ -4394,13 +4392,22 @@ async function _pdfAllIds() {
   } catch(e) { return []; }
 }
 
-/** Nome del PDF su Drive, ricostruito come in generaPDF() (per i rapportini creati prima della v2.74). */
+/** Nome file del PDF: aaaa-mm-gg_CODICE_Cliente_MDA-aaaa-XX-nnnn.pdf   (v2.75)
+ *  CODICE = codice commessa del cliente senza spazi (quello tra parentesi quadre nell'elenco clienti,
+ *  es. [M 174] → M174, [W 001] → W001). Se il cliente non ha un codice (es. VARIE) si usa, se c'è,
+ *  il testo del campo Commessa; altrimenti nessun codice. */
+function _rappPdfFilename(data, cliente, commessa, numRapp) {
+  const nomeCliente = (cliente ? cliente.nome : 'Cliente').replace(/[^a-zA-Z0-9À-ÿ]/g, '_').replace(/_+/g, '_');
+  let codice = (cliente && cliente.id !== 'VARIE' && cliente.codice) ? String(cliente.codice).replace(/[^a-zA-Z0-9]/g, '') : '';
+  if (!codice && commessa) codice = String(commessa).replace(/[^a-zA-Z0-9]/g, '_');
+  if (codice.toUpperCase() === nomeCliente.toUpperCase()) codice = ''; // evita "VARIE_VARIE"
+  return `${data}_${codice ? codice + '_' : ''}${nomeCliente}_${numRapp}.pdf`;
+}
+
+/** Nome del PDF su Drive per un rapportino già salvato (v2.74): usa il nome originale se noto. */
 function _rappPdfNameFor(r) {
   if (r.pdfName) return r.pdfName;
-  const c = CLIENTI.find(x => x.id === r.cliente);
-  const nomeCliente = (c ? c.nome : 'Cliente').replace(/[^a-zA-Z0-9À-ÿ]/g, '_').replace(/_+/g, '_');
-  const commessaPrefix = r.commessa ? String(r.commessa).replace(/[^a-zA-Z0-9]/g, '_') + '_' : '';
-  return `${r.data}_${commessaPrefix}${nomeCliente}_${_fmtRappNum(r.tecnico, r.numero)}.pdf`;
+  return _rappPdfFilename(r.data, CLIENTI.find(x => x.id === r.cliente), r.commessa, _fmtRappNum(r.tecnico, r.numero));
 }
 
 /** Riallinea i rapportini del tecnico corrente con i PDF realmente presenti su Drive (ultimi 45 giorni):
@@ -6659,7 +6666,7 @@ function generaOreAdPersonam() {
 /* ═══════════════════════════════════════════════════════════
    VERSIONE APP — controllo aggiornamento cache
 ═══════════════════════════════════════════════════════════ */
-const _APP_VERSION = '2.74'; // v2.74 PDF rapportini conservati sul dispositivo + Reinvia su Drive + collegamento per id; v2.73 sync agenda admin (aggiorna/rimuove appuntamenti modificati da altro admin, auto-sync 5 min) + sync presenze Drive più veloce; v2.72 W001; v2.71 checkbox "Cliente non presente" nel rapportino; v2.72 nuovo cliente W001 (migrazione _CLIENTI_NUOVI). v2.70: auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
+const _APP_VERSION = '2.75'; // v2.75 nome file PDF con codice commessa del cliente dopo la data; v2.74 PDF rapportini conservati sul dispositivo + Reinvia su Drive + collegamento per id; v2.73 sync agenda admin (aggiorna/rimuove appuntamenti modificati da altro admin, auto-sync 5 min) + sync presenze Drive più veloce; v2.72 W001; v2.71 checkbox "Cliente non presente" nel rapportino; v2.72 nuovo cliente W001 (migrazione _CLIENTI_NUOVI). v2.70: auto-refresh token Drive/Calendar (timer 2 min prima scadenza); visibilitychange per ripresa da background; auto-sync agenda tecnici ogni 15 min
 
 // ── Ripresa da background (v2.70) ─────────────────────────────────────────────
 // Quando l'app torna in primo piano (es. dopo ore in background su iOS/Android),
